@@ -1,0 +1,18 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "1.0.0",
+  "description": "Token-saving OpenAI Codex CLI bridge for Antigravity and Orchestrator: delegates heavy multi-file implementation, debugging, analysis, and code review to local Codex via MCP with compact summaries.",
+  "author": {
+    "name": "Niccole",
+    "url": "https://github.com/niccolecantdoit-rgb"
+  },
+  "homepage": "https://github.com/niccolecantdoit-rgb/antigravity-codex-bridge",
+  "repository": "https://github.com/niccolecantdoit-rgb/antigravity-codex-bridge",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查 Codex Bridge 与本机 Codex CLI 连通状态",
+    "让 Codex 只读分析当前项目的核心架构并给出精简结论",
+    "把当前未提交的改动交给 Codex 做一次代码审查"
+  ]
+}
