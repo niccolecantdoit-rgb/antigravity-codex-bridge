@@ -6,14 +6,25 @@
  * (Planner + Executor) with full JSONL logs persisted to disk and compact
  * structured summaries returned to keep Antigravity context usage low.
  */
-import { dirname, resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { executeCodex, readSavedLog, runDoctor } from './codex-runner.mjs'
+import {
+  DEFAULT_SETTINGS,
+  discoverCodexMetadata,
+  getSettingsPath,
+  loadSettings,
+  resetSettings,
+  saveSettings
+} from './config-store.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = resolve(__dirname, '..')
-const SERVER_VERSION = '1.0.0'
+const SERVER_VERSION = '1.1.0'
+const SETTINGS_URI = 'ui://codex-bridge/settings.html'
+const SETTINGS_HTML_PATH = process.env.CODEX_BRIDGE_SETTINGS_HTML || join(PLUGIN_ROOT, 'ui', 'settings-app.html')
 
 // Keep stdout strictly reserved for JSON-RPC 2.0 lines.
 const logErr = (...args) => {
@@ -26,6 +37,91 @@ console.warn = logErr
 console.debug = () => {}
 
 const TOOLS = [
+  {
+    name: 'codex_open_settings',
+    title: 'Codex Bridge',
+    description:
+      'Open the Codex Bridge Settings UI panel in Antigravity (side pane or full-page sidebar) to configure default/per-mode models, reasoning effort, timeouts, and prompt templates.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { resourceUri: SETTINGS_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Codex Bridge', hideFloatingComposer: true },
+          { type: 'global', title: 'Codex Bridge' }
+        ]
+      }
+    }
+  },
+  {
+    name: 'codex_ui_get_config',
+    description: 'App-only tool: read current Codex Bridge settings, defaults, discovered Codex models, and CLI status.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { visibility: ['app'] }
+    }
+  },
+  {
+    name: 'codex_ui_save_config',
+    description: 'App-only tool: validate and persist Codex Bridge settings to settings.json.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        config: {
+          type: 'object',
+          description: 'Settings object to save.'
+        }
+      },
+      required: ['config'],
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { visibility: ['app'] }
+    }
+  },
+  {
+    name: 'codex_ui_reset_config',
+    description: 'App-only tool: reset all, model, or prompt settings to defaults.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        section: {
+          type: 'string',
+          enum: ['all', 'models', 'prompts'],
+          description: 'Which section to reset (default "all").'
+        }
+      },
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { visibility: ['app'] }
+    }
+  },
+  {
+    name: 'codex_ui_probe',
+    description: 'App-only tool: run a fast read-only Codex connectivity probe.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: {
+          type: 'string',
+          description: 'Optional model override for the probe.'
+        }
+      },
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { visibility: ['app'] }
+    }
+  },
   {
     name: 'codex_doctor',
     description:
@@ -260,9 +356,84 @@ function textResult(data, isError = false) {
   }
 }
 
+function settingsResourceDescriptor() {
+  return {
+    uri: SETTINGS_URI,
+    name: 'Codex Bridge Settings',
+    description: 'Configuration panel for Codex Bridge models, reasoning effort, timeouts, and prompt templates.',
+    mimeType: 'text/html;profile=mcp-app',
+    _meta: {
+      ui: { prefersBorder: false }
+    }
+  }
+}
+
+async function buildUiPayload() {
+  const config = loadSettings(PLUGIN_ROOT)
+  const discovered = discoverCodexMetadata()
+  const doctor = await runDoctor({ probe: false, pluginRoot: PLUGIN_ROOT })
+  return {
+    config,
+    defaults: DEFAULT_SETTINGS,
+    discovered,
+    doctor,
+    settings_path: getSettingsPath(PLUGIN_ROOT)
+  }
+}
+
 async function handleToolCall(name, args = {}) {
   try {
     switch (name) {
+      case 'codex_open_settings': {
+        const payload = await buildUiPayload()
+        const modelLabel = payload.config.default_model || payload.discovered.config_default_model || '(codex default)'
+        const cliStatus = payload.doctor.found ? payload.doctor.version || 'connected' : 'not found'
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Codex Bridge Settings ready. CLI: ${cliStatus} | Default model: ${modelLabel} | Settings: ${payload.settings_path}`
+            }
+          ],
+          structuredContent: payload
+        }
+      }
+      case 'codex_ui_get_config': {
+        const payload = await buildUiPayload()
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload
+        }
+      }
+      case 'codex_ui_save_config': {
+        const { settings, settings_path } = saveSettings(PLUGIN_ROOT, args.config || {})
+        const result = { ok: true, config: settings, settings_path }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result
+        }
+      }
+      case 'codex_ui_reset_config': {
+        const section = ['all', 'models', 'prompts'].includes(args.section) ? args.section : 'all'
+        const { settings, settings_path } = resetSettings(PLUGIN_ROOT, section)
+        const result = { ok: true, section, config: settings, settings_path }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result
+        }
+      }
+      case 'codex_ui_probe': {
+        const res = await runDoctor({
+          probe: true,
+          model: args.model || undefined,
+          pluginRoot: PLUGIN_ROOT
+        })
+        return {
+          ...(res.found && res.probe_ok ? {} : { isError: true }),
+          content: [{ type: 'text', text: JSON.stringify(res) }],
+          structuredContent: res
+        }
+      }
       case 'codex_doctor': {
         const res = await runDoctor({
           probe: Boolean(args.probe),
@@ -366,7 +537,8 @@ async function handleRequest(msg) {
         sendResult(id, {
           protocolVersion: clientVersion,
           capabilities: {
-            tools: { listChanged: false }
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false }
           },
           serverInfo: {
             name: 'codex-bridge',
@@ -384,6 +556,34 @@ async function handleRequest(msg) {
       case 'tools/call': {
         const result = await handleToolCall(params?.name, params?.arguments)
         sendResult(id, result)
+        return
+      }
+      case 'resources/list': {
+        sendResult(id, { resources: [settingsResourceDescriptor()] })
+        return
+      }
+      case 'resources/read': {
+        const uri = params?.uri
+        if (uri !== SETTINGS_URI) {
+          sendError(id, -32602, `Unknown resource URI: ${uri}`)
+          return
+        }
+        let html
+        try {
+          html = await readFile(SETTINGS_HTML_PATH, 'utf8')
+        } catch (err) {
+          html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Codex Bridge 设置</title></head><body style="font-family:system-ui,sans-serif;padding:24px;"><h2>Settings UI bundle missing</h2><p>Expected: <code>${SETTINGS_HTML_PATH}</code></p><p>${String(err?.message ?? err)}</p></body></html>`
+        }
+        sendResult(id, {
+          contents: [
+            {
+              uri: SETTINGS_URI,
+              mimeType: 'text/html;profile=mcp-app',
+              text: html,
+              _meta: settingsResourceDescriptor()._meta
+            }
+          ]
+        })
         return
       }
       default:

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { readFile, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { composePrompt, loadSettings } from './config-store.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const INSTALL_GUIDANCE = 'Install OpenAI Codex CLI (`npm i -g @openai/codex`) or set CODEX_BIN to its path.'
@@ -416,19 +417,22 @@ export async function runDoctor({ probe = false, model, cwd, pluginRoot } = {}) 
   }
 
   if (probe) {
+    const settings = loadSettings(pluginRoot)
     const probeRes = await executeCodex({
       mode: 'analyze',
       prompt: 'Reply with exactly: OK',
       cwd: cwd && isExistingDir(cwd) ? cwd : os.tmpdir(),
-      model,
+      model: model || settings.default_model || undefined,
       ephemeral: true,
       timeoutSec: 60,
       maxOutputChars: 500,
+      skipPromptTemplates: true,
       pluginRoot
     })
     report.probe_ok = probeRes.ok
     report.probe_latency_ms = probeRes.duration_ms
     report.probe_reply = probeRes.summary.trim()
+    report.probe_model = probeRes.applied_config?.model || '(codex default)'
     if (!probeRes.ok) {
       report.probe_error = probeRes.error_tail || probeRes.warnings?.[0] || 'Probe failed'
     }
@@ -448,7 +452,7 @@ export async function executeCodex({
   mode,
   prompt,
   cwd,
-  sandbox = 'workspace-write',
+  sandbox,
   model,
   profile,
   sessionId,
@@ -458,6 +462,7 @@ export async function executeCodex({
   ephemeral = false,
   timeoutSec,
   maxOutputChars,
+  skipPromptTemplates = false,
   pluginRoot
 }) {
   const invocation = resolveCodexInvocation()
@@ -500,9 +505,35 @@ export async function executeCodex({
     }
   }
 
-  const defaultTimeout = mode === 'run' || mode === 'resume' ? 300 : 180
+  const settings = loadSettings(pluginRoot)
+  const explicitModel = typeof model === 'string' ? model.trim() : ''
+  const explicitProfile = typeof profile === 'string' ? profile.trim() : ''
+  const effectiveEffort = settings.reasoning_effort || ''
+  let effectiveModel = ''
+  let effectiveProfile = ''
+
+  if (mode === 'analyze') {
+    effectiveModel = explicitModel || settings.models.analyze || settings.default_model || ''
+    effectiveProfile = explicitProfile || settings.profile || ''
+  } else if (mode === 'run') {
+    effectiveModel = explicitModel || settings.models.run || settings.default_model || ''
+    effectiveProfile = explicitProfile || settings.profile || ''
+  } else if (mode === 'review') {
+    effectiveModel = explicitModel || settings.models.review || settings.default_model || ''
+  } else if (mode === 'resume') {
+    effectiveModel = explicitModel || ''
+  }
+
+  const defaultTimeout =
+    mode === 'run'
+      ? settings.timeouts.run_sec
+      : mode === 'resume'
+        ? settings.timeouts.run_sec
+        : mode === 'review'
+          ? settings.timeouts.review_sec
+          : settings.timeouts.analyze_sec
   const effectiveTimeoutSec = clampInt(timeoutSec, defaultTimeout, 10, 1800)
-  const effectiveMaxChars = clampInt(maxOutputChars, 6000, 500, 24000)
+  const effectiveMaxChars = clampInt(maxOutputChars, settings.max_output_chars || 6000, 500, 24000)
 
   const logsDir = getLogsDir(pluginRoot)
   const runId = randomBytes(4).toString('hex')
@@ -513,6 +544,11 @@ export async function executeCodex({
   const args = [...invocation.prefixArgs]
   let stdinText = ''
   const hasPrompt = typeof prompt === 'string' && prompt.trim().length > 0
+  const pushEffortOverride = () => {
+    if (effectiveEffort) {
+      args.push('-c', `model_reasoning_effort="${effectiveEffort}"`)
+    }
+  }
 
   if (mode === 'analyze') {
     if (!hasPrompt) {
@@ -535,10 +571,13 @@ export async function executeCodex({
     }
     args.push('exec', '-s', 'read-only', '--json', '-o', lastMsgFile, '-C', resolvedCwd, '--skip-git-repo-check')
     if (ephemeral) args.push('--ephemeral')
-    if (model) args.push('-m', String(model))
-    if (profile) args.push('-p', String(profile))
+    if (effectiveModel) args.push('-m', effectiveModel)
+    if (effectiveProfile) args.push('-p', effectiveProfile)
+    pushEffortOverride()
     args.push('-')
-    stdinText = prompt
+    stdinText = skipPromptTemplates
+      ? prompt
+      : composePrompt(prompt, settings.prompts.global_prefix, settings.prompts.analyze)
   } else if (mode === 'run') {
     if (!hasPrompt) {
       return {
@@ -558,11 +597,13 @@ export async function executeCodex({
         log_path: null
       }
     }
-    const safeSandbox = sandbox === 'read-only' ? 'read-only' : 'workspace-write'
+    const requestedSandbox = sandbox || settings.default_sandbox || 'workspace-write'
+    const safeSandbox = requestedSandbox === 'read-only' ? 'read-only' : 'workspace-write'
     args.push('exec', '-s', safeSandbox, '--json', '-o', lastMsgFile, '-C', resolvedCwd, '--skip-git-repo-check')
     if (ephemeral) args.push('--ephemeral')
-    if (model) args.push('-m', String(model))
-    if (profile) args.push('-p', String(profile))
+    if (effectiveModel) args.push('-m', effectiveModel)
+    if (effectiveProfile) args.push('-p', effectiveProfile)
+    pushEffortOverride()
     if (Array.isArray(addDirs)) {
       for (const dir of addDirs) {
         if (typeof dir === 'string' && dir.trim()) {
@@ -571,7 +612,9 @@ export async function executeCodex({
       }
     }
     args.push('-')
-    stdinText = prompt
+    stdinText = skipPromptTemplates
+      ? prompt
+      : composePrompt(prompt, settings.prompts.global_prefix, settings.prompts.run)
   } else if (mode === 'resume') {
     if (!hasPrompt) {
       return {
@@ -612,28 +655,41 @@ export async function executeCodex({
     }
     // `codex exec resume` does not accept -C or -s; cwd is set via spawn options.
     args.push('exec', 'resume', '--json', '-o', lastMsgFile, '--skip-git-repo-check')
-    if (model) args.push('-m', String(model))
+    if (effectiveModel) args.push('-m', effectiveModel)
+    pushEffortOverride()
     if (sid === 'last') {
       args.push('--last')
     } else {
       args.push(sid)
     }
     args.push('-')
-    stdinText = prompt
+    stdinText = skipPromptTemplates
+      ? prompt
+      : composePrompt(prompt, '', settings.prompts.resume)
   } else if (mode === 'review') {
-    // `codex exec review` does not accept -C or -s; cwd is set via spawn options.
+    // `codex exec review` does not accept -C, -s, or -p; cwd is set via spawn options.
     // Also, in codex-cli, --uncommitted / --base / --commit cannot be combined with [PROMPT].
     args.push('exec', 'review', '--json', '-o', lastMsgFile, '--skip-git-repo-check')
-    if (model) args.push('-m', String(model))
+    if (effectiveModel) args.push('-m', effectiveModel)
+    pushEffortOverride()
     const cleanCommit = typeof commitSha === 'string' ? commitSha.trim() : ''
     const cleanBase = typeof baseBranch === 'string' ? baseBranch.trim() : ''
-    if (hasPrompt) {
+    const reviewTemplate = skipPromptTemplates ? '' : (settings.prompts.review || '').trim()
+    const hasCustomReviewPrompt = hasPrompt || Boolean(reviewTemplate)
+    if (hasCustomReviewPrompt) {
+      const mergedPrompt = skipPromptTemplates
+        ? prompt
+        : composePrompt(
+            hasPrompt ? prompt : 'Review the changes concisely.',
+            settings.prompts.global_prefix,
+            reviewTemplate
+          )
       if (cleanCommit) {
-        stdinText = `Review commit ${cleanCommit}.\n\n${prompt}`
+        stdinText = `Review commit ${cleanCommit}.\n\n${mergedPrompt}`
       } else if (cleanBase) {
-        stdinText = `Review changes against base branch ${cleanBase}.\n\n${prompt}`
+        stdinText = `Review changes against base branch ${cleanBase}.\n\n${mergedPrompt}`
       } else {
-        stdinText = prompt
+        stdinText = mergedPrompt
       }
       args.push('-')
     } else if (cleanCommit) {
@@ -751,6 +807,11 @@ export async function executeCodex({
       commands_run: parsed.commandsRun,
       file_change_events: parsed.fileChangeEvents,
       usage: parsed.usage
+    },
+    applied_config: {
+      model: effectiveModel || '(codex default)',
+      reasoning_effort: effectiveEffort || '(codex default)',
+      profile: effectiveProfile || null
     },
     warnings: parsed.warnings,
     error_tail: errorTail || undefined,
